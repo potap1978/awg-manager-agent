@@ -806,7 +806,7 @@ async def client_config_qr(name: str):
 
 После ввода:
 1. `apt install` всех зависимостей
-2. Установка AWG .deb
+2. Сборка AWG из исходников (ядро + tools)
 3. Установка Go 1.23
 4. sysctl настройки (forwarding, proxy_arp)
 5. Создание и настройка `awg0` интерфейса

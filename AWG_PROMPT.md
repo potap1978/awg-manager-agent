@@ -1352,9 +1352,28 @@ apt update
 apt install -y make gcc net-tools resolvconf git python3 python3-pip \
     python3-venv nginx certbot qrencode
 
-# === Установка AWG ===
-wget -q "https://github.com/amnezia-vpn/amneziawg/raw/master/amneziawg-linux-$(uname -m).deb"
-dpkg -i amneziawg-linux-$(uname -m).deb
+# === Сборка AmneziaWG из исходников ===
+KERNEL_VER=$(uname -r)
+apt install -y linux-headers-${KERNEL_VER}
+
+echo ">>> Сборка amneziawg-linux-kernel-module..."
+mkdir -p ~/awg-src
+cd ~/awg-src
+git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git
+
+cd ~/awg-src/amneziawg-linux-kernel-module/src
+make dkms-install
+dkms add -m amneziawg -v 1.0.0
+dkms build -m amneziawg -v 1.0.0
+dkms install -m amneziawg -v 1.0.0
+
+echo ">>> Сборка amneziawg-tools..."
+cd ~/awg-src
+git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-tools.git
+cd amneziawg-tools/src
+make
+make install
+cd ~
 
 # === Установка Go ===
 wget -q "https://go.dev/dl/go1.23.0.linux-amd64.tar.gz"

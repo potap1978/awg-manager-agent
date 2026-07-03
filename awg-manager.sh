@@ -2021,7 +2021,7 @@ ssh.exec_command(f"powershell -NoProfile -EncodedCommand {encoded}")
 
 #### 1. AWG Kernel Module (ядро Ubuntu)
 
-Установлен через `.deb` пакет. Создаёт виртуальный сетевой интерфейс `awg0`.
+Собран из исходников. Создаёт виртуальный сетевой интерфейс `awg0`.
 
 **Команды работы с AWG:**
 ```bash
@@ -3205,17 +3205,38 @@ read -p "AWG Jmin [50]: " JMIN
 
 # === Установка пакетов ===
 apt update
-apt install -y make gcc net-tools resolvconf git python3 python3-pip \
+apt install -y make gcc net-tools resolvconf git python3 python3-pip dkms \
     python3-venv nginx certbot qrencode
 
-# === Установка AWG ===
-wget -q "https://github.com/amnezia-vpn/amneziawg/raw/master/amneziawg-linux-$(uname -m).deb"
-dpkg -i amneziawg-linux-$(uname -m).deb
 
 # === Установка Go ===
 wget -q "https://go.dev/dl/go1.23.0.linux-amd64.tar.gz"
 tar -C /usr/local -xzf go1.23.0.linux-amd64.tar.gz
 export PATH=$PATH:/usr/local/go/bin
+# === Сборка AmneziaWG из исходников ===
+echo ">>> Установка заголовков ядра..."
+KERNEL_VER=$(uname -r)
+apt install -y linux-headers-${KERNEL_VER}
+
+echo ">>> Клонирование amneziawg-linux-kernel-module..."
+mkdir -p ~/awg-src
+cd ~/awg-src
+git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git
+
+cd ~/awg-src/amneziawg-linux-kernel-module/src
+make dkms-install
+dkms add -m amneziawg -v 1.0.0
+dkms build -m amneziawg -v 1.0.0
+dkms install -m amneziawg -v 1.0.0
+
+echo ">>> Сборка amneziawg-tools..."
+cd ~/awg-src
+git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-tools.git
+cd amneziawg-tools/src
+make
+make install
+cd ~
+
 
 # === Sysctl ===
 cat >> /etc/sysctl.conf <<EOF
@@ -4380,7 +4401,7 @@ async def client_config_qr(name: str):
 
 После ввода:
 1. `apt install` всех зависимостей
-2. Установка AWG .deb
+2. Сборка AWG из исходников (ядро + tools)
 3. Установка Go 1.23
 4. sysctl настройки (forwarding, proxy_arp)
 5. Создание и настройка `awg0` интерфейса
