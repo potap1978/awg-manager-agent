@@ -960,8 +960,9 @@ manage_uninstall() {
 #  WEB PANEL SOURCE FILES (embedded Python)
 # ============================================================================
 install_web_panel_files() {
-local WEB_DIR="/opt/awg-web"
-local AGENTS_DIR="$WEB_DIR/agents"
+    local WEB_DIR="/opt/awg-web"
+    local AGENTS_DIR="$WEB_DIR/agents"
+    mkdir -p "$WEB_DIR" "$AGENTS_DIR" "$WEB_DIR/templates" "$WEB_DIR/clients" "$WEB_DIR/static"
 
 # ---- awg_manager.py ----
 cat > "$WEB_DIR/awg_manager.py" << 'AWGMGR'
@@ -1048,7 +1049,7 @@ def get_next_ip(params):
         for m in re.finditer(r'AllowedIPs = ([\d\.]+)/32', f.read()):
             used.add(m.group(1))
     for i in range(2, 255):
-        ip = f"10.66.66.{i}"
+        ip = f"10.99.99.{i}"
         if ip not in used: return ip
     return None
 
@@ -1099,7 +1100,7 @@ H4 = {h4}
     client_config += f"""[Peer]
 PublicKey = {server_pub}
 PresharedKey = {psk}
-AllowedIPs = 10.66.66.0/24, fd42:42:42::/64
+AllowedIPs = 10.99.99.0/24, fd42:42:42::/64
 Endpoint = {server_ip}:{port}
 PersistentKeepalive = 25
 """
@@ -1195,12 +1196,13 @@ AWGMGR
 cat > "$WEB_DIR/main.py" << 'MAINPY'
 import os, json, time, secrets, threading, subprocess, base64, io, re
 from fastapi import FastAPI, Request, HTTPException, Form, Query
-from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response, RedirectResponse
 from pydantic import BaseModel
 from awg_manager import *
 
 app = FastAPI(title="AmneziaWG Web Panel")
 shared_files = {}; shared_lock = threading.Lock()
+agent_links = {}; agent_links_lock = threading.Lock()
 
 def start_cleanup_thread():
     def cleanup():
@@ -1213,6 +1215,13 @@ def start_cleanup_thread():
                     try:
                         if os.path.exists(fpath): os.remove(fpath)
                     except: pass
+            with agent_links_lock:
+                expired_a = [t for t,(f,e) in agent_links.items() if now > e]
+                for token in expired_a:
+                    fpath,_ = agent_links.pop(token)
+                    try:
+                        if os.path.exists(fpath): os.remove(fpath)
+                    except: pass
     thread = threading.Thread(target=cleanup, daemon=True); thread.start()
 
 @app.on_event("startup")
@@ -1221,7 +1230,8 @@ async def startup(): start_cleanup_thread()
 @app.get("/", response_class=HTMLResponse)
 async def index():
     html_path = os.path.join(os.path.dirname(__file__), "templates", "index.html")
-    with open(html_path, encoding="utf-8") as f: return HTMLResponse(content=f.read())
+    with open(html_path, encoding="utf-8") as f:
+        return HTMLResponse(content=f.read(), headers={"Cache-Control":"no-store, no-cache, must-revalidate", "Pragma":"no-cache", "Expires":"0"})
 
 @app.get("/api/status")
 async def api_status():
@@ -1235,6 +1245,14 @@ async def api_status():
         "clients":clients,"agents":agents,"interface_info":interface_info}
 
 class ClientCreate(BaseModel): name: str
+
+@app.get("/api/clients")
+async def api_list_clients():
+    return {"clients": list_clients()}
+
+@app.get("/api/clients/{name}/qr")
+async def api_client_qr_alias(name: str):
+    return RedirectResponse(f"/api/clients/{name}/config/qr")
 
 @app.post("/api/clients")
 async def api_add_client(data: ClientCreate):
@@ -1311,6 +1329,43 @@ async def api_download_agent(name: str):
     agent_path = f"{AGENTS_DIR}/{name}.exe"
     if not os.path.exists(agent_path): raise HTTPException(404, detail="Agent not built")
     return FileResponse(agent_path, filename=f"{name}.exe", media_type="application/octet-stream")
+@app.get("/api/clients/{name}/agent/share")
+async def api_agent_share(name: str, request: Request):
+    agent_path = f"{AGENTS_DIR}/{name}.exe"
+    if not os.path.exists(agent_path): raise HTTPException(404, detail="Agent not built")
+    token = secrets.token_urlsafe(24)
+    import shutil
+    tmp = f"/tmp/agent_dl_{token}.exe"
+    shutil.copy2(agent_path, tmp)
+    expires_at = time.time() + 180
+    with agent_links_lock: agent_links[token] = (tmp, expires_at)
+    try:
+        pub = load_params().get("SERVER_PUB_IP","YOUR_SERVER_IP")
+    except Exception:
+        pub = "YOUR_SERVER_IP"
+    url = f"https://{pub}:8585/api/agentlink/{token}"
+    return {"url": url, "token": token, "expires_in": 180, "one_time": True}
+
+@app.get("/api/agentlink/{token}")
+async def api_agentlink(token: str):
+    with agent_links_lock: data = agent_links.get(token)
+    if not data: raise HTTPException(404, detail="Link expired or invalid")
+    fpath, expires_at = data
+    if time.time() > expires_at:
+        with agent_links_lock: agent_links.pop(token, None)
+        try: os.remove(fpath)
+        except: pass
+        raise HTTPException(404, detail="Link expired")
+    # one-time: remove token immediately, delete temp file after serving
+    with agent_links_lock: agent_links.pop(token, None)
+    if not os.path.exists(fpath): raise HTTPException(404, detail="File missing")
+    import threading
+    def _del():
+        try: os.remove(fpath)
+        except: pass
+    resp = FileResponse(fpath, filename="agent.exe", media_type="application/octet-stream")
+    threading.Timer(2.0, _del).start()
+    return resp
 
 @app.get("/api/clients/{name}/agent/ssh")
 async def api_get_ssh(name: str):
@@ -1500,6 +1555,7 @@ import (
     "crypto/ed25519"
     "crypto/rand"
     "crypto/x509"
+    "crypto/tls"
     "encoding/base64"
     "encoding/pem"
     "fmt"
@@ -1678,7 +1734,7 @@ func handleSSH(conn net.Conn, config *ssh.ServerConfig) {{
                 switch req.Type {{
                 case "exec":
                     req.Reply(true,nil)
-                    var payload struct{{Command string}}
+                    var payload struct{{Command string `ssh:"command"`}}
                     ssh.Unmarshal(req.Payload,&payload)
                     cmd := exec.Command("cmd.exe","/C",payload.Command)
                     var stdout,stderr bytes.Buffer; cmd.Stdout=&stdout; cmd.Stderr=&stderr
@@ -1698,7 +1754,8 @@ func handleSSH(conn net.Conn, config *ssh.ServerConfig) {{
 func startHeartbeat() {{
     for {{
         time.Sleep(30*time.Second)
-        resp, err := http.PostForm(fmt.Sprintf("http://%s/api/agents/heartbeat", SERVER_DOMAIN), url.Values{{"name":{{CLIENT_NAME}},"ip":{{TUN_IP}}}})
+        client := &http.Client{{Transport: &http.Transport{{TLSClientConfig: &tls.Config{{InsecureSkipVerify: true}}}}}}
+        resp, err := client.PostForm(fmt.Sprintf("https://%s:8585/api/agents/heartbeat", SERVER_DOMAIN), url.Values{{"name":{{CLIENT_NAME}},"ip":{{TUN_IP}}}})
         if err != nil {{ log.Printf("Heartbeat failed: %v", err) }} else {{ resp.Body.Close(); log.Printf("Heartbeat sent") }}
     }}
 }}
@@ -1721,7 +1778,7 @@ require (
 )
 '''
     with open(os.path.join(agent_dir,"go.mod"),"w") as f: f.write(go_mod_content)
-    dl = subprocess.run(["go","mod","tidy"],cwd=agent_dir,capture_output=True,text=True,timeout=120)
+    dl = subprocess.run(["go","mod","download"],cwd=agent_dir,capture_output=True,text=True,timeout=120)
     if dl.returncode != 0:
         print(f"go mod tidy failed: {dl.stderr[:500]}", file=sys.stderr)
         return False
@@ -1745,115 +1802,167 @@ BUILDAGENT
 cat > "$WEB_DIR/templates/index.html" << 'HTML'
 <!DOCTYPE html>
 <html lang="ru">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>AWG VPN Panel</title>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AmneziaWG Panel</title>
 <style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Segoe UI',sans-serif;background:linear-gradient(135deg,#0f0f1a,#1a1a2e 50%,#16213e);color:#e0e0e0;min-height:100vh;padding:20px}
-.container{max-width:1400px;margin:0 auto}
-header{background:rgba(255,255,255,0.05);backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:24px 32px;margin-bottom:24px;display:flex;justify-content:space-between;align-items:center}
-header h1{background:linear-gradient(135deg,#00ff88,#00cca3);-webkit-background-clip:text;-webkit-text-fill-color:transparent;font-weight:700}
-.status-badge{padding:8px 20px;border-radius:20px;font-size:0.9em;font-weight:600}
-.status-online{background:rgba(0,255,136,0.15);color:#00ff88;border:1px solid rgba(0,255,136,0.3)}
-.status-offline{background:rgba(255,68,68,0.15);color:#ff4444;border:1px solid rgba(255,68,68,0.3)}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-bottom:24px}
-.card{background:rgba(255,255,255,0.05);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,0.1);border-radius:12px;padding:20px}
-.card .label{font-size:0.8em;color:#888;text-transform:uppercase;letter-spacing:1px;margin-bottom:8px}
-.card .value{font-size:1.3em;font-weight:600;color:#fff}
-.card .value.green{color:#00ff88}
-.section{background:rgba(255,255,255,0.05);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:24px;margin-bottom:24px}
-.section h2{font-size:1.2em;margin-bottom:16px;color:#00ff88}
-table{width:100%;border-collapse:collapse}
-th,td{padding:12px 16px;text-align:left;border-bottom:1px solid rgba(255,255,255,0.08);font-size:0.9em}
-th{font-size:0.75em;text-transform:uppercase;letter-spacing:1px;color:#888;border-bottom:2px solid rgba(0,255,136,0.2)}
-tr:hover{background:rgba(255,255,255,0.03)}
-.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px}
-.dot-green{background:#00ff88;box-shadow:0 0 10px rgba(0,255,136,0.5)}
-.dot-red{background:#ff4444;box-shadow:0 0 10px rgba(255,68,68,0.5)}
-.btn{display:inline-flex;align-items:center;gap:6px;padding:8px 16px;border-radius:8px;border:none;cursor:pointer;font-size:0.85em;font-weight:500;transition:all 0.3s;text-decoration:none;color:#0f0f1a}
-.btn-sm{padding:4px 10px;font-size:0.8em}
-.btn-icon{font-size:1.3em;line-height:1}
-.btn-primary{background:#00ff88}.btn-primary:hover{background:#00cca3}
-.btn-danger{background:#ff4444;color:#fff}.btn-danger:hover{background:#cc3333}
-.btn-outline{background:transparent;border:1px solid rgba(255,255,255,0.2);color:#e0e0e0}
-.btn-outline:hover{border-color:#00ff88;color:#00ff88}
-.btn-outline.btn-danger{border-color:#ff4444;color:#ff4444}.btn-outline.btn-danger:hover{background:rgba(255,68,68,0.1)}
-.form-group{display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap}
-.form-input{flex:1;min-width:200px;padding:12px 16px;border-radius:8px;border:1px solid rgba(255,255,255,0.15);background:rgba(255,255,255,0.05);color:#fff;font-size:1em}
-.form-input:focus{outline:none;border-color:#00ff88}
-.toast{position:fixed;bottom:30px;right:30px;padding:16px 24px;border-radius:12px;font-weight:500;z-index:1000;animation:slideIn 0.3s}
-.toast-success{background:rgba(0,255,136,0.9);color:#0f0f1a}
-.toast-error{background:rgba(255,68,68,0.9);color:#fff}
-@keyframes slideIn{from{transform:translateX(100%);opacity:0}to{transform:translateX(0);opacity:1}}
-.actions{display:flex;gap:6px;flex-wrap:wrap}
-.modal{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.7);z-index:999;align-items:center;justify-content:center}
-.modal.active{display:flex}
-.modal-content{background:#1a1a2e;border-radius:16px;padding:32px;max-width:700px;width:90%;max-height:80vh;overflow-y:auto}
-.modal-content pre{background:rgba(0,0,0,0.3);padding:16px;border-radius:8px;overflow-x:auto;font-size:0.85em;margin:12px 0;white-space:pre-wrap;word-break:break-all}
-.modal-close{float:right;background:none;border:none;color:#888;font-size:1.5em;cursor:pointer}
-.modal-close:hover{color:#fff}
-</style></head><body><div class="container">
-<header><div><h1>&#9729; AmneziaWG Panel</h1><div style="font-size:0.6em;color:#888;margin-top:2px">Передай привеД потапУ !</div></div><div id="serverStatus" class="status-badge status-offline">&#9679; Checking...</div></header>
-<div class="cards" id="statsCards"></div>
-<div class="section"><h2>&#128101; Clients</h2>
-<div class="form-group"><input type="text" id="clientName" class="form-input" placeholder="Client name..." maxlength="20"><button class="btn btn-primary" onclick="addClient()">+ Add Client</button></div>
-<div style="overflow-x:auto"><table><thead><tr><th>Name</th><th>IPv4</th><th>Status</th><th>Handshake</th><th>Transfer</th><th>Config</th><th>Agent</th><th>SSH</th><th>Actions</th></tr></thead><tbody id="clientsTable"></tbody></table></div></div>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: #0d1117; color: #c9d1d9; font-family: -apple-system, Segoe UI, Roboto, sans-serif; padding: 20px; }
+.container { max-width: 1100px; margin: 0 auto; }
+header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+h1 { font-size: 1.4em; color: #fff; }
+.badge { padding: 8px 16px; border-radius: 20px; font-weight: 600; font-size: 0.9em; }
+.badge.online { background: rgba(0,255,136,0.15); color: #00ff88; border: 1px solid rgba(0,255,136,0.3); }
+.badge.offline { background: rgba(255,68,68,0.15); color: #ff4444; border: 1px solid rgba(255,68,68,0.3); }
+.cards { display: flex; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
+.card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px 16px; min-width: 120px; }
+.card .label { font-size: 0.75em; color: #888; }
+.card .value { font-size: 1.1em; color: #fff; margin-top: 4px; }
+.card .value.green { color: #00ff88; }
+.section { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 16px; margin-bottom: 20px; }
+.section h2 { font-size: 1.1em; margin-bottom: 12px; color: #fff; }
+input, button { font-family: inherit; }
+input[type=text] { background: #0d1117; border: 1px solid #30363d; color: #fff; padding: 8px 12px; border-radius: 6px; }
+button { background: #238636; color: #fff; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer; }
+button:hover { background: #2ea043; }
+button.danger { background: #da3633; }
+button.danger:hover { background: #f85149; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid #30363d; font-size: 0.9em; }
+th { color: #888; font-weight: 500; }
+.dot-green { color: #00ff88; } .dot-red { color: #ff4444; }
+.actions { display: flex; gap: 4px; }
+.actions button, .actions a { font-size: 0.8em; padding: 4px 8px; text-decoration: none; display: inline-block; }
+.toast { position: fixed; bottom: 20px; right: 20px; background: #30363d; color: #fff; padding: 12px 18px; border-radius: 8px; opacity: 0; transition: opacity 0.3s; max-width: 400px; }
+.toast.show { opacity: 1; }
+.toast.error { background: #da3633; }
+.toast.success { background: #238636; }
+.modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.7); }
+.modal.active { display: flex; align-items: center; justify-content: center; }
+.modal-content { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 20px; max-width: 600px; width: 90%; }
+.modal pre { background: #0d1117; padding: 12px; border-radius: 6px; white-space: pre-wrap; word-break: break-all; font-size: 0.85em; margin: 12px 0; }
+.modal-close { float: right; background: none; border: none; color: #888; font-size: 1.5em; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div><h1>&#9729; AmneziaWG Panel</h1><div style="font-size:0.6em;color:#888;margin-top:2px">Передай привет Потапу!</div></div>
+    <div id="serverStatus" class="badge offline">&#9679; Checking...</div>
+  </header>
+  <div class="cards" id="statsCards"></div>
+  <div class="section">
+    <h2>&#128101; Clients</h2>
+    <div style="margin-bottom:12px"><input type="text" id="clientName" placeholder="Client name..." maxlength="20"><button onclick="addClient()">+ Add Client</button></div>
+    <table>
+      <thead><tr><th>Name</th><th>IPv4</th><th>Status</th><th>Handshake</th><th>Transfer</th><th>Config</th><th>Agent</th><th>SSH</th><th>Del</th></tr></thead>
+      <tbody id="clientsTable"></tbody>
+    </table>
+  </div>
 </div>
-<div class="modal" id="configModal"><div class="modal-content"><span class="modal-close" onclick="closeModal()">&times;</span><h2 style="color:#00ff88;margin:0 0 16px">&#128196; Config</h2>
-<button class="btn btn-outline btn-sm" id="compatToggle" onclick="toggleCompat()">&#9881; Mobile version</button>
-<pre id="configContent"></pre><button class="btn btn-primary" onclick="closeModal()">Close</button></div></div>
-<div class="modal" id="sshModal"><div class="modal-content"><span class="modal-close" onclick="closeModal()">&times;</span><h2 style="color:#00ff88;margin:0 0 16px">&#128421; SSH</h2>
-<pre id="sshContent"></pre><button class="btn btn-primary" onclick="closeModal()">Close</button></div></div>
+<div class="modal" id="modal"><div class="modal-content"><span class="modal-close" onclick="closeModal()">&times;</span><pre id="modalText"></pre></div></div>
+<div class="toast" id="toast"></div>
 <script>
-var data=null; var currentConfigName=null;
-async function fetchAPI(url,opts={}){try{const r=await fetch(url,opts);if(!r.ok){const t=await r.text();throw new Error(t.substring(0,200))}return await r.json()}catch(e){showToast(e.message,'error');return null}}
-function showToast(msg,type='success'){const t=document.createElement('div');t.className='toast toast-'+type;t.textContent=msg;document.body.appendChild(t);setTimeout(()=>t.remove(),4000)}
-function closeModal(){document.getElementById('configModal').classList.remove('active');document.getElementById('sshModal').classList.remove('active')}
-function toggleCompat(){if(currentConfigName){viewConfig(currentConfigName,true)}}
-async function loadStatus(){
- data=await fetchAPI('/api/status');if(!data)return;
- const sb=document.getElementById('serverStatus');
- if(data.status==='running'){sb.className='status-badge status-online';sb.innerHTML='&#9679; Online - '+data.public_ip+':'+data.port}
- else{sb.className='status-badge status-offline';sb.innerHTML='&#9679; Offline'}
- document.getElementById('statsCards').innerHTML='<div class="card"><div class="label">Interface</div><div class="value">'+data.interface+'</div></div>'+
- '<div class="card"><div class="label">Public Key</div><div class="value" style="font-size:0.9em;font-family:monospace">'+data.public_key.substring(0,20)+'...</div></div>'+
- '<div class="card"><div class="label">Port</div><div class="value green">'+data.port+'</div></div>'+
- '<div class="card"><div class="label">Clients</div><div class="value green">'+data.clients.length+'</div></div>';
- const tb=document.getElementById('clientsTable');tb.innerHTML='';
- for(const c of data.clients){
-  const tr=document.createElement('tr');
-  const dot=c.online?'dot-green':'dot-red';
-  tr.innerHTML='<td><strong>'+c.name+'</strong></td><td style="font-family:monospace">'+c.allowed_ips.split(",")[0]+'</td>'+
-   '<td><span class="dot '+dot+'"></span>'+(c.online?'Online':'Offline')+'</td>'+
-   '<td style="font-size:0.85em;color:#999">'+c.handshake+'</td><td style="font-size:0.85em;color:#999">'+c.transfer+'</td>'+
-   '<td><div class="actions"><button class="btn btn-outline btn-sm btn-icon" onclick="viewConfig(\''+c.name+'\')" title="Config">&#128196;</button>'+
-   '<a class="btn btn-outline btn-sm btn-icon" href="/api/clients/'+c.name+'/config/download" title="Download">&#128229;</a>'+
-   '<button class="btn btn-outline btn-sm btn-icon" onclick="viewQR(\''+c.name+'\')" title="QR code"><svg viewBox="0 0 16 16" width="14" height="14" style="display:block;fill:currentColor"><path d="M1 1h5v5H1V1zm1 1v3h3V2H2zm9-1h5v5h-5V1zm1 1v3h3V2h-3zM1 10h5v5H1v-5zm1 1v3h3v-3H2zm5-9h1v1H7V2zm2 0h1v1H9V2zm0 2h1v1H9V4zm-4 2h1v2h-1V6zm9 0h1v1h-1V6zm-4 1h3v1H9V7zm-2 2h1v2H7V9zm2 0h7v1H9V9zm2 2h1v1h-1v-1zm-1 2h2v1h-2v-1zm3 0h1v1h-1v-1zm-8 1h1v1H6v-1z"/></svg></button></div></td>'+
-    '<td><div class="actions" style="flex-direction:column;gap:2px">'+
-    '<div style="display:flex;align-items:center;gap:4px">'+
-    '<span style="font-size:1.4em;line-height:1;'+(c.has_agent?'color:#00ff88':'color:#ff4444')+'">'+(c.has_agent?'&#10003;':'&#10007;')+'</span>'+
-    '<button class="btn btn-outline btn-sm" style="font-size:0.75em;padding:1px 8px" onclick="buildAgent(\''+c.name+'\')">&#128736; Агент</button></div>'+
-    (c.has_agent?'<div style="display:flex;gap:2px">'+
-    '<a class="btn btn-outline btn-sm" href="/api/clients/'+c.name+'/agent/download" title="Download agent" style="font-size:0.8em;padding:1px 6px">&#128229;</a>'+
-    '<button class="btn btn-outline btn-sm" onclick="buildAgent(\''+c.name+'\')" title="Rebuild agent" style="font-size:0.8em;padding:1px 6px">&#128260;</button>'+
-    '<button class="btn btn-outline btn-sm" onclick="deleteAgent(\''+c.name+'\')" title="Delete agent" style="font-size:0.8em;padding:1px 6px;color:#ff4444">&#128465;</button></div>':'')+
-    '</td>'+
-    '<td>'+(c.has_ssh?'<button class="btn btn-outline btn-sm btn-icon" onclick="showSSH(\''+c.name+'\')" title="SSH credentials">&#128273;</button>':'<span style="color:#666">-</span>')+'</td>'+
-    '<td><button class="btn btn-outline btn-danger btn-sm btn-icon" onclick="deleteClient(\''+c.name+'\')" title="Delete client">&#128465;</button></td>';
-  tb.appendChild(tr)
- }
+function toast(msg, type) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.className = 'toast show ' + (type || 'success');
+  setTimeout(() => t.className = 'toast', 3000);
 }
-async function addClient(){const n=document.getElementById('clientName').value.trim();if(!n||!/^[a-zA-Z0-9_-]+$/.test(n)||n.length>20){showToast('Invalid name','error');return}
-const r=await fetchAPI('/api/clients',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:n})});if(r){showToast('Client "'+n+'" created! SSH: '+r.client.ssh_password);document.getElementById('clientName').value='';loadStatus()}}
-async function deleteClient(n){if(!confirm('Delete client "'+n+'"?'))return;const r=await fetchAPI('/api/clients/'+n,{method:'DELETE'});if(r){showToast('Deleted');loadStatus()}}
-async function deleteAgent(n){if(!confirm('Delete agent for "'+n+'"?'))return;const r=await fetchAPI('/api/agents/'+n,{method:'DELETE'});if(r){showToast('Agent deleted');loadStatus()}}
-async function viewConfig(n,compat){currentConfigName=n;const q=compat?'?compat=true':'';const r=await fetch('/api/clients/'+n+'/config'+q);if(r.ok){const t=await r.text();document.getElementById('configContent').textContent=t;document.getElementById('sshModal').classList.remove('active');document.getElementById('configModal').classList.add('active')}}
-async function viewQR(n){const r=await fetch('/api/clients/'+n+'/config/qr');if(r.ok){const b=await r.blob();const u=URL.createObjectURL(b);document.getElementById('configContent').innerHTML='<img src="'+u+'" style="max-width:300px;display:block;margin:0 auto">';document.getElementById('configModal').classList.add('active')}}
-async function buildAgent(n){showToast('Building agent for '+n+'...','success');if(!confirm('Build/rebuild agent "'+n+'"?'))return;const r=await fetchAPI('/api/clients/'+n+'/agent/build',{method:'POST'});if(!r)return;const poll=setInterval(async()=>{const s=await fetchAPI('/api/clients/'+n+'/agent/status');if(!s)return;if(s.status==='done'){clearInterval(poll);showToast('Agent built! SSH: '+s.ssh.username+'/'+s.ssh.password);loadStatus()}else if(s.status==='error'){clearInterval(poll);showToast('Build failed: '+s.error,'error')}},2000)}
-async function showSSH(n){const r=await fetchAPI('/api/clients/'+n+'/agent/ssh');if(r){const m='SSH for "'+n+'":\nUser: '+r.username+'\nPass: '+r.password+'\nHost: '+r.host+'\nPort: '+r.port;document.getElementById('sshContent').textContent=m;document.getElementById('configModal').classList.remove('active');document.getElementById('sshModal').classList.add('active')}else{showToast('No SSH creds','error')}}
-loadStatus();setInterval(loadStatus,10000);
-</script></body></html>
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  if (!r.ok) { const e = await r.text(); throw new Error(e.substring(0,200)); }
+  return r.json();
+}
+async function loadStatus() {
+  try {
+    const d = await api('/api/status');
+    const sb = document.getElementById('serverStatus');
+    if (d.status === 'running') { sb.className = 'badge online'; sb.innerHTML = '&#9679; Online - ' + d.public_ip + ':' + d.port; }
+    else { sb.className = 'badge offline'; sb.innerHTML = '&#9679; Offline'; }
+    document.getElementById('statsCards').innerHTML =
+      '<div class="card"><div class="label">Interface</div><div class="value">' + d.interface + '</div></div>' +
+      '<div class="card"><div class="label">Clients</div><div class="value green">' + d.clients.length + '</div></div>' +
+      '<div class="card"><div class="label">Port</div><div class="value green">' + d.port + '</div></div>';
+    renderClients(d.clients);
+  } catch (e) {
+    const sb = document.getElementById('serverStatus');
+    sb.className = 'badge offline';
+    sb.innerHTML = '&#9679; Error: ' + String(e.message || e).substring(0,80);
+  }
+}
+function renderClients(clients) {
+  const tb = document.getElementById('clientsTable');
+  tb.innerHTML = '';
+  for (const c of clients) {
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td><strong>' + c.name + '</strong></td>' +
+      '<td style="font-family:monospace">' + (c.allowed_ips || '').split(',')[0] + '</td>' +
+      '<td class="' + (c.online ? 'dot-green' : 'dot-red') + '">' + (c.online ? '&#9679;' : '&#9679;') + '</td>' +
+      '<td>' + (c.handshake || 'N/A') + '</td>' +
+      '<td>' + (c.transfer || '-') + '</td>' +
+      '<td><a class="badge" style="text-decoration:none" href="/api/clients/' + c.name + '/config/download">&#128229;</a></td>' +
+      '<td>' + (c.has_agent
+        ? '<a class="badge" style="text-decoration:none" href="/api/clients/' + c.name + '/agent/download">&#128229;</a> ' +
+          '<button onclick="shareAgent(\'' + c.name + '\')">&#128279;</button> ' +
+          '<button onclick="buildAgent(\'' + c.name + '\')">&#128260;</button>'
+        : '<button onclick="buildAgent(\'' + c.name + '\')">&#128736; Build</button>') + '</td>' +
+      '<td>' + (c.has_ssh ? '<button onclick="showSSH(\'' + c.name + '\')">&#128273;</button>' : '-') + '</td>' +
+      '<td><button class="danger" onclick="delClient(\'' + c.name + '\')">&#128465;</button></td>';
+    tb.appendChild(tr);
+  }
+}
+async function addClient() {
+  const n = document.getElementById('clientName').value.trim();
+  if (!n) return;
+  try {
+    await api('/api/clients', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: n }) });
+    document.getElementById('clientName').value = '';
+    toast('Client created');
+    loadStatus();
+  } catch (e) { toast(e.message, 'error'); }
+}
+async function delClient(n) {
+  if (!confirm('Delete ' + n + '?')) return;
+  try { await api('/api/clients/' + n, { method: 'DELETE' }); toast('Deleted'); loadStatus(); }
+  catch (e) { toast(e.message, 'error'); }
+}
+async function buildAgent(n) {
+  if (!confirm('Build agent for ' + n + '?')) return;
+  toast('Building...');
+  try {
+    await api('/api/clients/' + n + '/agent/build', { method: 'POST' });
+    const poll = setInterval(async () => {
+      const s = await api('/api/clients/' + n + '/agent/status');
+      if (s.status === 'done') { clearInterval(poll); toast('Built! SSH: ' + s.ssh.username + '/' + s.ssh.password); loadStatus(); }
+      else if (s.status === 'error') { clearInterval(poll); toast('Build failed: ' + s.error, 'error'); }
+    }, 2000);
+  } catch (e) { toast(e.message, 'error'); }
+}
+async function shareAgent(n) {
+  try {
+    const r = await api('/api/clients/' + n + '/agent/share');
+    showModal('🔗 Временная ссылка (3 мин, один раз):\n\n' + r.url + '\n\nСкопировано в буфер.');
+    try { await navigator.clipboard.writeText(r.url); } catch (e) {}
+  } catch (e) { toast(e.message, 'error'); }
+}
+async function showSSH(n) {
+  try {
+    const r = await api('/api/clients/' + n + '/agent/ssh');
+    showModal('SSH для ' + n + ':\nUser: ' + r.username + '\nPass: ' + r.password + '\nHost: ' + r.host + '\nPort: ' + r.port);
+  } catch (e) { toast(e.message, 'error'); }
+}
+function showModal(text) { document.getElementById('modalText').textContent = text; document.getElementById('modal').classList.add('active'); }
+function closeModal() { document.getElementById('modal').classList.remove('active'); }
+loadStatus();
+setInterval(loadStatus, 10000);
+</script>
+</body>
+</html>
 HTML
-    cat > "/home/qqq/awg-deploy/AWG_PROMPT.md" << 'PROMPT'
+    mkdir -p /root/awg-manag
+    cat > "/root/awg-manag/AWG_PROMPT.md" << 'PROMPT'
 # PROMPT: AmneziaWG Full Stack Project (Ubuntu 24.04 + Windows Agent)
 
 ## ⚠️ ЖЁСТКИЕ НЕПРИКАСАЕМЫЕ CONSTRAINTS
@@ -2218,7 +2327,7 @@ def _next_ip(self) -> int:
             if len(parts) >= 5 and parts[4]:  # allowedips
                 for ip in parts[4].split(","):
                     ip = ip.strip().split("/")[0]
-                    if ip.startswith("10.66.66."):
+                    if ip.startswith("10.99.99."):
                         used.add(int(ip.split(".")[3]))
     except:
         used = set()
@@ -3188,20 +3297,128 @@ set -e
 echo "=== AmneziaWG Full Stack Deployment ==="
 echo ""
 
-# === Ввод параметров ===
-read -p "Server public IP: " SERVER_IP
-read -p "AWG listen port [53602]: " AWG_PORT
-read -p "IPv4 subnet [10.99.99.0/24]: " IPV4_SUBNET
-read -p "IPv6 subnet [fd42:42:42::/64]: " IPV6_SUBNET
-read -p "DNS primary [1.1.1.1]: " DNS1
-read -p "DNS secondary [1.0.0.1]: " DNS2
-read -p "Domain (for Let's Encrypt, or empty for self-signed): " DOMAIN
-read -p "Web panel username [admin]: " WEB_USER
+# === Ввод параметров (идентично amneziawg_v2.0-install-SRC) ===
+# Detect public IP
+SERVER_PUB_IP=$(curl -s ifconfig.me)
+if [[ -z ${SERVER_PUB_IP} ]]; then
+    SERVER_PUB_IP=$(curl -s ipv6.icanhazip.com)
+fi
+read -rp "Public IPv4 or IPv6 address or domain: " -e -i "${SERVER_PUB_IP}" SERVER_PUB_IP
+
+# Detect public interface and pre-fill for the user
+SERVER_NIC="$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)"
+until [[ ${SERVER_PUB_NIC} =~ ^[a-zA-Z0-9_]+$ ]]; do
+read -rp "Public interface: " -e -i "${SERVER_NIC}" SERVER_PUB_NIC
+done
+
+until [[ ${SERVER_AWG_NIC} =~ ^[a-zA-Z0-9_]+$ && ${#SERVER_AWG_NIC} -lt 16 ]]; do
+read -rp "AmneziaWG interface name: " -e -i awg0 SERVER_AWG_NIC
+done
+
+until [[ ${SERVER_AWG_IPV4} =~ ^([0-9]{1,3}\.){3} ]]; do
+read -rp "Server AmneziaWG IPv4: " -e -i 10.66.66.1 SERVER_AWG_IPV4
+done
+
+until [[ ${SERVER_AWG_IPV6} =~ ^([a-f0-9]{1,4}:){3,4}: ]]; do
+read -rp "Server AmneziaWG IPv6: " -e -i fd42:42:42::1 SERVER_AWG_IPV6
+done
+
+# Generate random number within private ports range
+RANDOM_PORT=$(shuf -i49152-65535 -n1)
+until [[ ${SERVER_PORT} =~ ^[0-9]+$ ]] && [ "${SERVER_PORT}" -ge 1 ] && [ "${SERVER_PORT}" -le 65535 ]; do
+read -rp "Server AmneziaWG port [1-65535]: " -e -i "${RANDOM_PORT}" SERVER_PORT
+done
+
+# Adguard DNS by default
+until [[ ${CLIENT_DNS_1} =~ ^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$ ]]; do
+read -rp "First DNS resolver to use for the clients: " -e -i 1.1.1.1 CLIENT_DNS_1
+done
+until [[ ${CLIENT_DNS_2} =~ ^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$ ]]; do
+read -rp "Second DNS resolver to use for the clients (optional): " -e -i 1.0.0.1 CLIENT_DNS_2
+if [[ ${CLIENT_DNS_2} == "" ]]; then
+    CLIENT_DNS_2="${CLIENT_DNS_1}"
+fi
+done
+
+until [[ ${ALLOWED_IPS} =~ ^.+$ ]]; do
+echo -e "\nAmneziaWG uses a parameter called AllowedIPs to determine what is routed over the VPN."
+read -rp "Allowed IPs list for generated clients (leave default to route everything): " -e -i '0.0.0.0/0,::/0' ALLOWED_IPS
+if [[ ${ALLOWED_IPS} == "" ]]; then
+    ALLOWED_IPS="0.0.0.0/0,::/0"
+fi
+done
+
+# Keepalive interval
+until [[ ${KEEPALIVE} =~ ^[0-9]+$ ]] && [ "${KEEPALIVE}" -ge 0 ] && [ "${KEEPALIVE}" -le 65535 ]; do
+read -rp "Keepalive interval [0-65535]: " -e -i 15 KEEPALIVE
+done
+
+# Jc
+RANDOM_AWG_JC=$(shuf -i3-10 -n1)
+until [[ ${SERVER_AWG_JC} =~ ^[0-9]+$ ]] && (( ${SERVER_AWG_JC} >= 1 )) && (( ${SERVER_AWG_JC} <= 128 )); do
+read -rp "Server AmneziaWG Jc [1-128]: " -e -i "${RANDOM_AWG_JC}" SERVER_AWG_JC
+done
+
+# Jmin
+until [[ ${SERVER_AWG_JMIN} =~ ^[0-9]+$ ]] && (( ${SERVER_AWG_JMIN} >= 1 )) && (( ${SERVER_AWG_JMIN} <= 1280 )); do
+read -rp "Server AmneziaWG Jmin [1-1280]: " -e -i 50 SERVER_AWG_JMIN
+done
+
+# Jmax
+until [[ ${SERVER_AWG_JMAX} =~ ^[0-9]+$ ]] && (( ${SERVER_AWG_JMAX} >= 1 )) && (( ${SERVER_AWG_JMAX} <= 1280 )); do
+read -rp "Server AmneziaWG Jmax [1-1280]: " -e -i 1000 SERVER_AWG_JMAX
+done
+
+# S1-S4
+RANDOM_AWG_S1=$(shuf -i15-150 -n1)
+RANDOM_AWG_S2=$(shuf -i15-150 -n1)
+RANDOM_AWG_S3=$(shuf -i15-150 -n1)
+RANDOM_AWG_S4=$(shuf -i15-150 -n1)
+until [[ ${SERVER_AWG_S1} =~ ^[0-9]+$ ]] && (( ${SERVER_AWG_S1} >= 15 )) && (( ${SERVER_AWG_S1} <= 150 )); do
+read -rp "Server AmneziaWG S1 [15-150]: " -e -i "${RANDOM_AWG_S1}" SERVER_AWG_S1
+done
+until [[ ${SERVER_AWG_S2} =~ ^[0-9]+$ ]] && (( ${SERVER_AWG_S2} >= 15 )) && (( ${SERVER_AWG_S2} <= 150 )); do
+read -rp "Server AmneziaWG S2 [15-150]: " -e -i "${RANDOM_AWG_S2}" SERVER_AWG_S2
+done
+until [[ ${SERVER_AWG_S3} =~ ^[0-9]+$ ]] && (( ${SERVER_AWG_S3} >= 15 )) && (( ${SERVER_AWG_S3} <= 150 )); do
+read -rp "Server AmneziaWG S3 [15-150]: " -e -i "${RANDOM_AWG_S3}" SERVER_AWG_S3
+done
+until [[ ${SERVER_AWG_S4} =~ ^[0-9]+$ ]] && (( ${SERVER_AWG_S4} >= 15 )) && (( ${SERVER_AWG_S4} <= 150 )); do
+read -rp "Server AmneziaWG S4 [15-150]: " -e -i "${RANDOM_AWG_S4}" SERVER_AWG_S4
+done
+
+# I1-I5
+read -rp "I1 [default: <b 0x0844...>]: " SERVER_AWG_I1
+read -rp "I2 (optional, press Enter to skip): " SERVER_AWG_I2
+read -rp "I3 (optional, press Enter to skip): " SERVER_AWG_I3
+read -rp "I4 (optional, press Enter to skip): " SERVER_AWG_I4
+read -rp "I5 (optional, press Enter to skip): " SERVER_AWG_I5
+
+# Web panel settings
+read -rp "Domain (for Let's Encrypt, or empty for self-signed): " DOMAIN
+read -rp "Web panel username [admin]: " -e -i admin WEB_USER
 read -s -p "Web panel password: " WEB_PASS
 echo ""
-read -p "AWG Jc [10]: " JC
-read -p "AWG Jmin [50]: " JMIN
-# ... остальные параметры
+
+# Map to internal vars used later
+SERVER_IP="${SERVER_PUB_IP}"
+AWG_PORT="${SERVER_PORT}"
+IPV4_SUBNET="${SERVER_AWG_IPV4%.*}.0/24"
+IPV6_SUBNET="${SERVER_AWG_IPV6%:*}::/64"
+DNS1="${CLIENT_DNS_1}"
+DNS2="${CLIENT_DNS_2}"
+JC="${SERVER_AWG_JC}"
+JMIN="${SERVER_AWG_JMIN}"
+JMAX="${SERVER_AWG_JMAX}"
+S1="${SERVER_AWG_S1}"
+S2="${SERVER_AWG_S2}"
+S3="${SERVER_AWG_S3}"
+S4="${SERVER_AWG_S4}"
+I1="${SERVER_AWG_I1}"
+I2="${SERVER_AWG_I2}"
+I3="${SERVER_AWG_I3}"
+I4="${SERVER_AWG_I4}"
+I5="${SERVER_AWG_I5}"
 
 # === Установка пакетов ===
 apt update
@@ -3210,8 +3427,8 @@ apt install -y make gcc net-tools resolvconf git python3 python3-pip dkms \
 
 
 # === Установка Go ===
-wget -q "https://go.dev/dl/go1.23.0.linux-amd64.tar.gz"
-tar -C /usr/local -xzf go1.23.0.linux-amd64.tar.gz
+wget -q "https://go.dev/dl/go1.24.4.linux-amd64.tar.gz"
+tar -C /usr/local -xzf go1.24.4.linux-amd64.tar.gz
 export PATH=$PATH:/usr/local/go/bin
 # === Сборка AmneziaWG из исходников ===
 echo ">>> Установка заголовков ядра..."
@@ -3247,18 +3464,27 @@ EOF
 sysctl -p
 
 # === Создание AWG интерфейса ===
-ip link add dev awg0 type awg
-ip addr add 10.99.99.1/24 dev awg0
-ip addr add fd42:42:42::1/64 dev awg0
-ip link set awg0 up
+ip link add dev ${SERVER_AWG_NIC} type awg
+ip addr add ${SERVER_AWG_IPV4%.*}.1/24 dev ${SERVER_AWG_NIC}
+ip addr add ${SERVER_AWG_IPV6%:*}::1/64 dev ${SERVER_AWG_NIC}
+ip link set ${SERVER_AWG_NIC} up
 
 # === Настройка AWG ===
 awg genkey | tee /etc/amnezia/amneziawg/privatekey | awg pubkey > /etc/amnezia/amneziawg/publickey
-awg set awg0 private-key /etc/amnezia/amneziawg/privatekey
-awg set awg0 listen-port $AWG_PORT
-awg set awg0 jc $JC
-awg set awg0 jmin $JMIN
-# ... остальные параметры
+awg set ${SERVER_AWG_NIC} private-key /etc/amnezia/amneziawg/privatekey
+awg set ${SERVER_AWG_NIC} listen-port ${SERVER_PORT}
+awg set ${SERVER_AWG_NIC} jc ${SERVER_AWG_JC}
+awg set ${SERVER_AWG_NIC} jmin ${SERVER_AWG_JMIN}
+awg set ${SERVER_AWG_NIC} jmax ${SERVER_AWG_JMAX}
+awg set ${SERVER_AWG_NIC} s1 ${SERVER_AWG_S1}
+awg set ${SERVER_AWG_NIC} s2 ${SERVER_AWG_S2}
+awg set ${SERVER_AWG_NIC} s3 ${SERVER_AWG_S3}
+awg set ${SERVER_AWG_NIC} s4 ${SERVER_AWG_S4}
+[ -n "${SERVER_AWG_I1}" ] && awg set ${SERVER_AWG_NIC} i1 ${SERVER_AWG_I1}
+[ -n "${SERVER_AWG_I2}" ] && awg set ${SERVER_AWG_NIC} i2 ${SERVER_AWG_I2}
+[ -n "${SERVER_AWG_I3}" ] && awg set ${SERVER_AWG_NIC} i3 ${SERVER_AWG_I3}
+[ -n "${SERVER_AWG_I4}" ] && awg set ${SERVER_AWG_NIC} i4 ${SERVER_AWG_I4}
+[ -n "${SERVER_AWG_I5}" ] && awg set ${SERVER_AWG_NIC} i5 ${SERVER_AWG_I5}
 
 # === Сохранение params ===
 cat > /etc/amnezia/amneziawg/params <<EOF
@@ -3592,7 +3818,7 @@ curl -u ADMIN:sTr0nG!pAsS#9 https://vpn.example.com/api/agents
 
 PROMPT
 
-    cat > "/home/qqq/awg-deploy/AWG_SKILL.md" << 'SKILL'
+    cat > "/root/awg-manag/AWG_SKILL.md" << 'SKILL'
 # AmneziaWG Full Stack Skill (Ubuntu 24.04 + Windows Agent)
 
 ## Architecture
@@ -3712,7 +3938,7 @@ def add_client(name):
 
     # 2. Выбор IP
     next_octet = next_free_ip(nic)  # первый свободный /24 в подсети
-    ipv4 = f"10.66.66.{next_octet}/24"
+    ipv4 = f"10.99.99.{next_octet}/24"
     ipv6 = f"fd42:42:42::{next_octet}/64"
 
     # 3. Чтение /etc/amnezia/amneziawg/awg0.conf
@@ -4624,6 +4850,346 @@ if os.path.exists(creds_path):
 "
 }
 
+
+# ============================================================================
+#  FULL INSTALL (AmneziaWG + Web Panel) — real, executable
+# ============================================================================
+installAmneziaWG() {
+    info "Starting full AmneziaWG + Web Panel installation"
+
+    # ---------- 1. Ask parameters (identical to amneziawg_v2.0-install-SRC) ----------
+    SERVER_PUB_IP=$(curl -s ifconfig.me)
+    if [[ -z ${SERVER_PUB_IP} ]]; then
+        SERVER_PUB_IP=$(curl -s ipv6.icanhazip.com)
+    fi
+    read -rp "Public IPv4 address: " -e -i "${SERVER_PUB_IP}" SERVER_PUB_IP
+    SERVER_PUB_NIC="$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)"
+    read -rp "Public interface: " -e -i "${SERVER_PUB_NIC}" SERVER_PUB_NIC
+    SERVER_AWG_NIC="awg0"
+    read -rp "WireGuard/AWG interface name: " -e -i "${SERVER_AWG_NIC}" SERVER_AWG_NIC
+    SERVER_AWG_IPV4="10.99.99.1"
+    read -rp "Server's WireGuard/AWG IPv4: " -e -i "${SERVER_AWG_IPV4}" SERVER_AWG_IPV4
+    SERVER_AWG_IPV6="fd42:42:42::1"
+    read -rp "Server's WireGuard/AWG IPv6: " -e -i "${SERVER_AWG_IPV6}" SERVER_AWG_IPV6
+    SERVER_PORT=53602
+    read -rp "Server's WireGuard/AWG port [1-65535]: " -e -i "${SERVER_PORT}" SERVER_PORT
+    CLIENT_DNS_1="1.1.1.1"
+    read -rp "First DNS resolver to use for the clients: " -e -i "${CLIENT_DNS_1}" CLIENT_DNS_1
+    CLIENT_DNS_2="1.0.0.1"
+    read -rp "Second DNS resolver to use for the clients (optional): " -e -i "${CLIENT_DNS_2}" CLIENT_DNS_2
+    ALLOWED_IPS="10.99.99.0/24, fd42:42:42::/64"
+    read -rp "Allowed IPs (for the client): " -e -i "${ALLOWED_IPS}" ALLOWED_IPS
+    KEEPALIVE="15"
+    read -rp "Client's Keepalive (seconds, 0 to disable): " -e -i "${KEEPALIVE}" KEEPALIVE
+    SERVER_AWG_JC=10
+    read -rp "JC (0-20, 0 to disable): " -e -i "${SERVER_AWG_JC}" SERVER_AWG_JC
+    SERVER_AWG_JMIN=50
+    read -rp "JMIN (0-40, 0 to disable): " -e -i "${SERVER_AWG_JMIN}" SERVER_AWG_JMIN
+    SERVER_AWG_JMAX=1000
+    read -rp "JMAX (10-4000, 0 to disable): " -e -i "${SERVER_AWG_JMAX}" SERVER_AWG_JMAX
+    SERVER_AWG_S1=26
+    read -rp "S1 (0-200, 0 to disable): " -e -i "${SERVER_AWG_S1}" SERVER_AWG_S1
+    SERVER_AWG_S2=45
+    read -rp "S2 (0-200, 0 to disable): " -e -i "${SERVER_AWG_S2}" SERVER_AWG_S2
+    SERVER_AWG_S3=129
+    read -rp "S3 (0-200, 0 to disable): " -e -i "${SERVER_AWG_S3}" SERVER_AWG_S3
+    SERVER_AWG_S4=21
+    read -rp "S4 (0-200, 0 to disable): " -e -i "${SERVER_AWG_S4}" SERVER_AWG_S4
+    DEFAULT_I1="<b 0x084481800001000300000000077469636b65747306776964676574096b696e6f706f69736b0272750000010001c00c0005000100000039001806776964676574077469636b6574730679616e646578c025c0390005000100000039002b1765787465726e616c2d7469636b6574732d776964676574066166697368610679616e646578036e657400c05d000100010000001c000457fafe25>"
+    read -rp "I1 (hex, Enter = default): " -e -i "${DEFAULT_I1}" SERVER_AWG_I1
+    [ -z "${SERVER_AWG_I1}" ] && SERVER_AWG_I1="${DEFAULT_I1}"
+    read -rp "I2 (hex, Enter = empty): " SERVER_AWG_I2
+    read -rp "I3 (hex, Enter = empty): " SERVER_AWG_I3
+    read -rp "I4 (hex, Enter = empty): " SERVER_AWG_I4
+    read -rp "I5 (hex, Enter = empty): " SERVER_AWG_I5
+    # H1-H4: random non-overlapping ranges (identical to amneziawg_v2.0-install-SRC)
+    RANGE_SIZE=100000000; MIN_VAL=5; MAX_VAL=2147483647; GAP=1
+    RAW_AVAILABLE=$((MAX_VAL - MIN_VAL - GAP * 3))
+    AVAILABLE_RANGE=$((RAW_AVAILABLE - RAW_AVAILABLE % 4))
+    SEGMENT_SIZE=$((AVAILABLE_RANGE / 4))
+    RANDOM_OFFSET_MAX=$((SEGMENT_SIZE - RANGE_SIZE))
+    if command -v shuf >/dev/null 2>&1; then
+      H1_START=$((MIN_VAL + $(shuf -i0-${RANDOM_OFFSET_MAX} -n1)))
+      H2_START=$((MIN_VAL + SEGMENT_SIZE + GAP + $(shuf -i0-${RANDOM_OFFSET_MAX} -n1)))
+      H3_START=$((MIN_VAL + (SEGMENT_SIZE + GAP) * 2 + $(shuf -i0-${RANDOM_OFFSET_MAX} -n1)))
+      H4_SEGMENT_START=$((MIN_VAL + (SEGMENT_SIZE + GAP) * 3))
+      H4_SEGMENT_MAX_START=$((MAX_VAL - RANGE_SIZE))
+      (( H4_SEGMENT_START > H4_SEGMENT_MAX_START )) && H4_SEGMENT_START=${H4_SEGMENT_MAX_START}
+      H4_RANDOM_OFFSET_MAX=$((MAX_VAL - H4_SEGMENT_START - RANGE_SIZE))
+      (( H4_RANDOM_OFFSET_MAX < 0 )) && H4_RANDOM_OFFSET_MAX=0
+      H4_START=$((H4_SEGMENT_START + $(shuf -i0-${H4_RANDOM_OFFSET_MAX} -n1)))
+    else
+      H1_START=$((MIN_VAL + RANDOM % (RANDOM_OFFSET_MAX + 1)))
+      H2_START=$((MIN_VAL + SEGMENT_SIZE + GAP + RANDOM % (RANDOM_OFFSET_MAX + 1)))
+      H3_START=$((MIN_VAL + (SEGMENT_SIZE + GAP) * 2 + RANDOM % (RANDOM_OFFSET_MAX + 1)))
+      H4_SEGMENT_START=$((MIN_VAL + (SEGMENT_SIZE + GAP) * 3))
+      H4_SEGMENT_MAX_START=$((MAX_VAL - RANGE_SIZE))
+      (( H4_SEGMENT_START > H4_SEGMENT_MAX_START )) && H4_SEGMENT_START=${H4_SEGMENT_MAX_START}
+      H4_RANDOM_OFFSET_MAX=$((MAX_VAL - H4_SEGMENT_START - RANGE_SIZE))
+      (( H4_RANDOM_OFFSET_MAX < 0 )) && H4_RANDOM_OFFSET_MAX=0
+      H4_START=$((H4_SEGMENT_START + RANDOM % (H4_RANDOM_OFFSET_MAX + 1)))
+    fi
+    H1_MIN=${H1_START}; H1_MAX=$((H1_START + RANGE_SIZE))
+    H2_MIN=${H2_START}; H2_MAX=$((H2_START + RANGE_SIZE))
+    H3_MIN=${H3_START}; H3_MAX=$((H3_START + RANGE_SIZE))
+    H4_MIN=${H4_START}; H4_MAX=$((H4_START + RANGE_SIZE))
+    read -rp "Server AmneziaWG H1 [5-2147483647] (format: min-max or single value): " -e -i "${H1_MIN}-${H1_MAX}" SERVER_AWG_H1
+    read -rp "Server AmneziaWG H2 [5-2147483647] (format: min-max or single value): " -e -i "${H2_MIN}-${H2_MAX}" SERVER_AWG_H2
+    read -rp "Server AmneziaWG H3 [5-2147483647] (format: min-max or single value): " -e -i "${H3_MIN}-${H3_MAX}" SERVER_AWG_H3
+    read -rp "Server AmneziaWG H4 [5-2147483647] (format: min-max or single value): " -e -i "${H4_MIN}-${H4_MAX}" SERVER_AWG_H4
+    read -rp "Domain (for Let's Encrypt, or empty for self-signed): " DOMAIN
+    WEB_USER="admin"
+    read -rp "Web panel username [admin]: " -e -i "${WEB_USER}" WEB_USER
+    read -s -rp "Web panel password: " WEB_PASS
+    echo ""
+    [ -z "${WEB_PASS}" ] && WEB_PASS="admin"
+
+    # ---------- 2. Packages ----------
+    info "Installing system packages"
+    apt-get update -y
+    apt-get install -y make gcc net-tools resolvconf git python3 python3-pip \
+        python3-venv nginx certbot qrencode ca-certificates curl wget dkms
+
+    # ---------- 3. Go (needed to build Windows agent) ----------
+    info "Installing Go"
+    if ! command -v go >/dev/null 2>&1; then
+        wget -q "https://go.dev/dl/go1.24.4.linux-amd64.tar.gz" -O /tmp/go.tgz
+        tar -C /usr/local -xzf /tmp/go.tgz
+        rm -f /tmp/go.tgz
+    fi
+    export PATH=$PATH:/usr/local/go/bin
+
+    # ---------- 4. Build AmneziaWG kernel module + tools ----------
+    info "Building AmneziaWG kernel module (dkms)"
+    KERNEL_VER=$(uname -r)
+    apt-get install -y "linux-headers-${KERNEL_VER}"
+    mkdir -p ~/awg-src && cd ~/awg-src
+    rm -rf amneziawg-linux-kernel-module
+    git clone https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git
+    cd ~/awg-src/amneziawg-linux-kernel-module/src
+    make dkms-install
+    dkms add -m amneziawg -v 1.0.0 2>/dev/null || true
+    dkms build -m amneziawg -v 1.0.0 2>/dev/null || true
+    dkms install -m amneziawg -v 1.0.0 2>/dev/null || true
+    cd ~/awg-src
+    rm -rf amneziawg-tools
+    git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-tools.git
+    cd ~/awg-src/amneziawg-tools/src
+    make && make install
+    cd ~
+    modprobe amneziawg 2>/dev/null || true
+    # NOTE: 'ip link help' does NOT list 'awg'/'amneziawg' type even when module works.
+    # Do NOT gate on it — use 'ip link add dev X type amneziawg' (module registers 'amneziawg', not 'awg').
+    info "AmneziaWG module loaded: $(lsmod | grep -q amneziawg && echo yes || echo no)"
+
+    # ---------- 5. Sysctl ----------
+    info "Configuring sysctl (IP forwarding)"
+    grep -q "net.ipv4.ip_forward=1" /etc/sysctl.conf || echo "net.ipv4.ip_forward=1" >> /etc/sysctl.conf
+    grep -q "net.ipv6.conf.all.forwarding=1" /etc/sysctl.conf || echo "net.ipv6.conf.all.forwarding=1" >> /etc/sysctl.conf
+    sysctl -p
+
+    # Fix DNS: systemd-resolved stub (127.0.0.53) may fail to resolve github.com,
+    # breaking 'go mod download' for agent build. Use public resolvers directly.
+    info "Configuring DNS (public resolvers)"
+    rm -f /etc/resolv.conf
+    printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf
+
+    # ---------- 6. AWG interface + keys ----------
+    info "Creating ${SERVER_AWG_NIC} interface"
+    mkdir -p /etc/amnezia/amneziawg
+    ip link add dev ${SERVER_AWG_NIC} type amneziawg 2>/dev/null || true
+
+    awg genkey | tee /etc/amnezia/amneziawg/privatekey | awg pubkey > /etc/amnezia/amneziawg/publickey
+    awg set ${SERVER_AWG_NIC} private-key /etc/amnezia/amneziawg/privatekey
+    awg set ${SERVER_AWG_NIC} listen-port ${SERVER_PORT}
+    awg set ${SERVER_AWG_NIC} jc ${SERVER_AWG_JC}
+    awg set ${SERVER_AWG_NIC} jmin ${SERVER_AWG_JMIN}
+    awg set ${SERVER_AWG_NIC} jmax ${SERVER_AWG_JMAX}
+    awg set ${SERVER_AWG_NIC} s1 ${SERVER_AWG_S1}
+    awg set ${SERVER_AWG_NIC} s2 ${SERVER_AWG_S2}
+    awg set ${SERVER_AWG_NIC} s3 ${SERVER_AWG_S3}
+    awg set ${SERVER_AWG_NIC} s4 ${SERVER_AWG_S4}
+    # NOTE: i1 is NOT applied via 'awg set' (module rejects hex-string format inline).
+    # It is applied via 'awg-quick up' (awg setconf) below, which accepts I1=<b 0x...>.
+    [ -n "${SERVER_AWG_I2}" ] && awg set ${SERVER_AWG_NIC} i2 ${SERVER_AWG_I2}
+    [ -n "${SERVER_AWG_I3}" ] && awg set ${SERVER_AWG_NIC} i3 ${SERVER_AWG_I3}
+    [ -n "${SERVER_AWG_I4}" ] && awg set ${SERVER_AWG_NIC} i4 ${SERVER_AWG_I4}
+    [ -n "${SERVER_AWG_I5}" ] && awg set ${SERVER_AWG_NIC} i5 ${SERVER_AWG_I5}
+
+    # H1-H4 (from questions; fallback to default ranges if empty)
+    [ -z "${SERVER_AWG_H1}" ] && SERVER_AWG_H1="5-100000005"
+    [ -z "${SERVER_AWG_H2}" ] && SERVER_AWG_H2="100000006-200000006"
+    [ -z "${SERVER_AWG_H3}" ] && SERVER_AWG_H3="200000007-300000007"
+    [ -z "${SERVER_AWG_H4}" ] && SERVER_AWG_H4="300000008-400000008"
+    awg set ${SERVER_AWG_NIC} h1 ${SERVER_AWG_H1}
+    awg set ${SERVER_AWG_NIC} h2 ${SERVER_AWG_H2}
+    awg set ${SERVER_AWG_NIC} h3 ${SERVER_AWG_H3}
+    awg set ${SERVER_AWG_NIC} h4 ${SERVER_AWG_H4}
+
+    # params file (consumed by web panel + scripts)
+    cat > /etc/amnezia/amneziawg/params <<EOF
+SERVER_AWG_NIC='${SERVER_AWG_NIC}'
+SERVER_PUB_IP='${SERVER_PUB_IP}'
+SERVER_PUB_NIC='${SERVER_PUB_NIC}'
+SERVER_PORT='${SERVER_PORT}'
+SERVER_PUB_KEY='$(cat /etc/amnezia/amneziawg/publickey)'
+SERVER_AWG_IPV4='${SERVER_AWG_IPV4}'
+SERVER_AWG_IPV6='${SERVER_AWG_IPV6}'
+SERVER_AWG_JC='${SERVER_AWG_JC}'
+SERVER_AWG_JMIN='${SERVER_AWG_JMIN}'
+SERVER_AWG_JMAX='${SERVER_AWG_JMAX}'
+SERVER_AWG_S1='${SERVER_AWG_S1}'
+SERVER_AWG_S2='${SERVER_AWG_S2}'
+SERVER_AWG_S3='${SERVER_AWG_S3}'
+SERVER_AWG_S4='${SERVER_AWG_S4}'
+SERVER_AWG_I1='${SERVER_AWG_I1}'
+SERVER_AWG_I2='${SERVER_AWG_I2}'
+SERVER_AWG_I3='${SERVER_AWG_I3}'
+SERVER_AWG_I4='${SERVER_AWG_I4}'
+SERVER_AWG_I5='${SERVER_AWG_I5}'
+SERVER_AWG_H1='${SERVER_AWG_H1}'
+SERVER_AWG_H2='${SERVER_AWG_H2}'
+SERVER_AWG_H3='${SERVER_AWG_H3}'
+SERVER_AWG_H4='${SERVER_AWG_H4}'
+CLIENT_DNS_1='${CLIENT_DNS_1}'
+CLIENT_DNS_2='${CLIENT_DNS_2}'
+ALLOWED_IPS='${ALLOWED_IPS}'
+KEEPALIVE='${KEEPALIVE}'
+WEB_USER='${WEB_USER}'
+WEB_PASS='${WEB_PASS}'
+EOF
+
+    # awg0.conf (server-side config with empty [Peer] section managed later)
+    cat > /etc/amnezia/amneziawg/awg0.conf <<EOF
+[Interface]
+PrivateKey = $(cat /etc/amnezia/amneziawg/privatekey)
+ListenPort = ${SERVER_PORT}
+Address = ${SERVER_AWG_IPV4}/24, ${SERVER_AWG_IPV6}/64
+DNS = ${CLIENT_DNS_1}, ${CLIENT_DNS_2}
+Jc = ${SERVER_AWG_JC}
+Jmin = ${SERVER_AWG_JMIN}
+Jmax = ${SERVER_AWG_JMAX}
+S1 = ${SERVER_AWG_S1}
+S2 = ${SERVER_AWG_S2}
+S3 = ${SERVER_AWG_S3}
+S4 = ${SERVER_AWG_S4}
+I1 = ${SERVER_AWG_I1}
+${SERVER_AWG_I2:+I2 = ${SERVER_AWG_I2}}
+${SERVER_AWG_I3:+I3 = ${SERVER_AWG_I3}}
+${SERVER_AWG_I4:+I4 = ${SERVER_AWG_I4}}
+${SERVER_AWG_I5:+I5 = ${SERVER_AWG_I5}}
+H1 = ${SERVER_AWG_H1}
+H2 = ${SERVER_AWG_H2}
+H3 = ${SERVER_AWG_H3}
+H4 = ${SERVER_AWG_H4}
+EOF
+
+    # Persist interface via awg-quick (applies I1 through setconf - module rejects inline i1)
+    cp /etc/amnezia/amneziawg/awg0.conf /etc/wireguard/awg0.conf 2>/dev/null || true
+    systemctl enable awg-quick@awg0 2>/dev/null || true
+    awg-quick down ${SERVER_AWG_NIC} 2>/dev/null || true
+    awg-quick up /etc/amnezia/amneziawg/awg0.conf 2>/dev/null || true
+
+    # ---------- 7. Web panel files (uses embedded fixed files) ----------
+    info "Deploying web panel source files"
+    install_web_panel_files
+
+    # ---------- 8. Python venv ----------
+    info "Creating Python venv + installing deps"
+    cd /opt/awg-web
+    python3 -m venv .venv
+    source .venv/bin/activate
+    pip install --upgrade pip
+    pip install fastapi uvicorn python-multipart jinja2 paramiko aiofiles
+    deactivate
+
+    # ---------- 9. systemd service (WITH Go env fixes) ----------
+    info "Writing systemd unit /etc/systemd/system/awg-web.service"
+    cat > /etc/systemd/system/awg-web.service <<EOF
+[Unit]
+Description=AWG Web Panel
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/awg-web
+ExecStart=/opt/awg-web/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8586 --log-level info
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/awg-web
+Environment=PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/root
+Environment=GOPATH=/root/go
+Environment=GOMODCACHE=/root/go/pkg/mod
+Environment=GOFLAGS=-mod=mod
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    # ---------- 10. nginx (self-signed, 8585 -> 8586) ----------
+    info "Configuring nginx (self-signed cert on :8585)"
+    mkdir -p /etc/nginx/ssl
+    if [ -n "$DOMAIN" ]; then
+        certbot certonly --nginx -d "$DOMAIN" --non-interactive --agree-tos -m admin@"$DOMAIN" || true
+        CERT="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
+        KEY="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
+    else
+        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            -keyout /etc/nginx/ssl/awg-web.key -out /etc/nginx/ssl/awg-web.crt \
+            -subj "/CN=${SERVER_PUB_IP}"
+        CERT="/etc/nginx/ssl/awg-web.crt"
+        KEY="/etc/nginx/ssl/awg-web.key"
+    fi
+    # basic auth
+    apt-get install -y apache2-utils
+    htpasswd -bc /etc/nginx/.htpasswd "$WEB_USER" "$WEB_PASS"
+    cat > /etc/nginx/sites-available/awg-web <<EOF
+server {
+    listen 8585 ssl;
+    server_name _;
+    ssl_certificate $CERT;
+    ssl_certificate_key $KEY;
+    auth_basic "AWG Panel";
+    auth_basic_user_file /etc/nginx/.htpasswd;
+    location = /api/agents/heartbeat {
+        auth_basic off;
+        proxy_pass http://127.0.0.1:8586;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+    location / {
+        proxy_pass http://127.0.0.1:8586;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+    ln -sf /etc/nginx/sites-available/awg-web /etc/nginx/sites-enabled/awg-web
+    rm -f /etc/nginx/sites-enabled/default
+    nginx -t
+    systemctl restart nginx
+
+    # ---------- 11. enable + start ----------
+    systemctl daemon-reload
+    systemctl enable awg-quick@awg0 2>/dev/null || true
+    systemctl enable awg-web
+    systemctl restart awg-web
+
+    ok "Installation complete!"
+    echo "Web panel: https://${SERVER_PUB_IP}:8585/"
+    echo "Username: ${WEB_USER}"
+    echo "Password: ${WEB_PASS}"
+    echo "AWG port: ${SERVER_PORT}"
+    echo "Subnet: ${SERVER_AWG_IPV4}/24, ${SERVER_AWG_IPV6}/64"
+}
+
 # ============================================================================
 #  MAIN
 # ============================================================================
@@ -4638,4 +5204,6 @@ if [[ -e "${AMNEZIAWG_DIR}/params" ]]; then
     manageMenu
 else
     installAmneziaWG
+    loadParams
+    manageMenu
 fi
