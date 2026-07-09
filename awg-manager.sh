@@ -768,7 +768,8 @@ function manageMenu() {
 
     while true; do
         clear
-        local AWG_S=$(systemctl is-active awg0 2>/dev/null || echo inactive)
+        local AWG_S
+        if ip -br link show awg0 2>/dev/null | grep -q "UP"; then AWG_S="active"; else AWG_S=$(systemctl is-active awg-quick@awg0 2>/dev/null || echo inactive); fi
         local WEB_S=$(systemctl is-active awg-web 2>/dev/null || echo inactive)
         local CC=$(grep -c "^### Client" "$SERVER_AWG_CONF" 2>/dev/null || echo 0)
         echo "============================================"
@@ -819,6 +820,129 @@ function manageMenu() {
     done
 }
 
+# ---------- API helper (console menu → web panel API) ----------
+API_BASE="https://127.0.0.1:8585"
+WEB_USER_CACHE="${WEB_USER_CACHE:-}"
+WEB_PASS_CACHE="${WEB_PASS_CACHE:-}"
+
+api_ask_creds() {
+    if [ -z "$WEB_PASS_CACHE" ]; then
+        WEB_USER_CACHE=$(grep '^WEB_USER=' "$AMNEZIAWG_DIR/params" 2>/dev/null | cut -d"'" -f2)
+        WEB_PASS_CACHE=$(grep '^WEB_PASS=' "$AMNEZIAWG_DIR/params" 2>/dev/null | cut -d"'" -f2)
+        [ -z "$WEB_USER_CACHE" ] && WEB_USER_CACHE="admin"
+        # if still empty (params missing), ask once
+        if [ -z "$WEB_PASS_CACHE" ]; then
+            read -rsp "Web panel password: " WEB_PASS_CACHE; echo
+            # save to params so we don't ask again next time
+            if [ -n "$WEB_PASS_CACHE" ] && [ -f "$AMNEZIAWG_DIR/params" ]; then
+                grep -q '^WEB_USER=' "$AMNEZIAWG_DIR/params" || echo "WEB_USER='$WEB_USER_CACHE'" >> "$AMNEZIAWG_DIR/params"
+                grep -q '^WEB_PASS=' "$AMNEZIAWG_DIR/params" && sed -i "s|^WEB_PASS=.*|WEB_PASS='$WEB_PASS_CACHE'|" "$AMNEZIAWG_DIR/params" || echo "WEB_PASS='$WEB_PASS_CACHE'" >> "$AMNEZIAWG_DIR/params"
+            fi
+        fi
+    fi
+}
+
+api_post() { curl -s -k -u "$WEB_USER_CACHE:$WEB_PASS_CACHE" -X POST "$API_BASE$1" "${@:2}"; }
+api_get()  { curl -s -k -u "$WEB_USER_CACHE:$WEB_PASS_CACHE" "$API_BASE$1"; }
+api_del()  { curl -s -k -u "$WEB_USER_CACHE:$WEB_PASS_CACHE" -X DELETE "$API_BASE$1"; }
+
+printClients() {
+    echo "--- Clients ---"
+    CLIENT_NAMES=()
+    while IFS= read -r nm; do
+        [ -z "$nm" ] && continue
+        CLIENT_NAMES+=("$nm")
+    done < <(api_get "/api/status" | python3 -c "import sys,json
+try:
+    d=json.load(sys.stdin)
+    for c in d.get('clients',[]): print(c.get('name'))
+except Exception:
+    pass" 2>/dev/null)
+    if [ ${#CLIENT_NAMES[@]} -eq 0 ]; then
+        echo "  (no clients)"
+    else
+        local i=1
+        for nm in "${CLIENT_NAMES[@]}"; do
+            echo "  $i) $nm"
+            i=$((i+1))
+        done
+    fi
+    echo ""
+}
+
+selectClient() {
+    # reads a number from user, sets global CLIENT_SEL to the chosen name
+    CLIENT_SEL=""
+    local n=${#CLIENT_NAMES[@]}
+    [ "$n" -eq 0 ] && return
+    read -rp "Select client number: " num
+    if [[ "$num" =~ ^[0-9]+$ ]] && [ "$num" -ge 1 ] && [ "$num" -le "$n" ]; then
+        CLIENT_SEL="${CLIENT_NAMES[$((num-1))]}"
+    fi
+}
+
+newClient() {
+    api_ask_creds
+    read -rp "Client name: " name
+    [ -z "$name" ] && return
+    local out=$(api_post "/api/clients" -H "Content-Type: application/json" -d "{\"name\":\"$name\"}")
+    echo "$out" | grep -q "error" && err "$(echo "$out" | head -c 200)" || ok "Client '$name' created"
+    printClients
+}
+
+listClients() {
+    api_ask_creds
+    printClients
+}
+
+revokeClient() {
+    api_ask_creds
+    printClients
+    selectClient
+    [ -z "$CLIENT_SEL" ] && return
+    local name="$CLIENT_SEL"
+    local out=$(api_del "/api/clients/$name")
+    echo "$out" | grep -q "error" && err "$(echo "$out" | head -c 200)" || ok "Client '$name' revoked"
+    printClients
+}
+
+showClientQR() {
+    api_ask_creds
+    printClients
+    selectClient
+    [ -z "$CLIENT_SEL" ] && return
+    local name="$CLIENT_SEL"
+    local cfg=$(api_get "/api/clients/$name/config/download")
+    if echo "$cfg" | grep -q "error\|<!DOCTYPE"; then err "Config not found"; return; fi
+    echo "$cfg" > "/tmp/${name}.conf"
+    if command -v qrencode >/dev/null; then qrencode -t ANSIUTF8 -r "/tmp/${name}.conf"; else echo "$cfg"; fi
+    echo "Config saved: /tmp/${name}.conf"
+}
+
+changeIParams() {
+    local conf="$AMNEZIAWG_DIR/awg0.conf"
+    [ ! -f "$conf" ] && err "awg0.conf not found" && return
+    echo "--- Current I1-I5 ---"
+    grep -E "^I[0-9] " "$conf" | sed 's/= /=/'
+    echo ""
+    read -rp "New I1 (Enter=keep): " i1
+    read -rp "New I2 (Enter=keep): " i2
+    read -rp "New I3 (Enter=keep): " i3
+    read -rp "New I4 (Enter=keep): " i4
+    read -rp "New I5 (Enter=keep): " i5
+    [ -n "$i1" ] && sed -i "s|^I1 = .*|I1 = $i1|" "$conf"
+    for v in 2 3 4 5; do
+        local val="${!v}"
+        if [ -n "$val" ]; then
+            if grep -q "^I$v = " "$conf"; then sed -i "s|^I$v = .*|I$v = $val|" "$conf"; else echo "I$v = $val" >> "$conf"; fi
+        fi
+    done
+    echo "Restarting awg0 with new params..."
+    awg-quick down awg0 2>/dev/null || true
+    awg-quick up "$conf" 2>&1 | tail -3
+    ok "I1-I5 updated"
+}
+
 manage_web_panel() {
     echo ""
     echo "--- Web Panel Status ---"
@@ -837,12 +961,11 @@ manage_web_panel() {
 
 manage_build_agent() {
     echo ""
-    local CC=$(grep -E "^### Client" "$SERVER_AWG_CONF" 2>/dev/null)
-    if [ -z "$CC" ]; then echo "No clients!"; return; fi
-    echo "$CC" | while IFS= read -r line; do echo "  $(echo "$line" | sed 's/^### Client //')"; done
-    echo ""
-    read -rp "Client name: " name
-    [ -z "$name" ] && return
+    api_ask_creds
+    printClients
+    selectClient
+    [ -z "$CLIENT_SEL" ] && return
+    local name="$CLIENT_SEL"
     local conf_path="/opt/awg-web/clients/${name}.conf"
     if [ ! -f "$conf_path" ]; then err "Config not found at $conf_path"; return; fi
     buildAgentFor "$name" "$conf_path"
@@ -5195,15 +5318,18 @@ EOF
 # ============================================================================
 export PATH=$PATH:/usr/local/go/bin
 
-# Check for root, virt, OS...
-initialCheck
+# Only auto-run menu when executed as a script (not when sourced for testing)
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    # Check for root, virt, OS...
+    initialCheck
 
-# Check if AmneziaWG is already installed
-if [[ -e "${AMNEZIAWG_DIR}/params" ]]; then
-    loadParams
-    manageMenu
-else
-    installAmneziaWG
-    loadParams
-    manageMenu
+    # Check if AmneziaWG is already installed
+    if [[ -e "${AMNEZIAWG_DIR}/params" ]]; then
+        loadParams
+        manageMenu
+    else
+        installAmneziaWG
+        loadParams
+        manageMenu
+    fi
 fi

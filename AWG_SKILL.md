@@ -77,6 +77,29 @@ heartbeat-off, htpasswd, DNS public resolvers, enable services.
 returns `https://IP:8585/api/agentlink/{token}`. One-time: serves, deletes token + temp file (2s Timer).
 Original `.exe` untouched. Button 🔗 in UI copies link to clipboard.
 
+## Console menu (awg-manager.sh → manageMenu)
+
+`bash /root/awg-manager.sh` opens a 14-item menu. All items WORK (fixed:
+`newClient: command not found`, wrong AWG status, empty revoke list).
+
+- AWG status shown via `ip -br link show awg0 | grep UP` (NOT `systemctl is-active awg0`
+  — awg0 is an interface, not a unit; `awg-quick@awg0` is the unit).
+- Clients managed via FastAPI, NOT grep awg0.conf. Menu calls API with curl (basic-auth):
+  - `printClients()` — fills `CLIENT_NAMES` from `GET /api/status`, prints numbered `1) name`...
+  - `selectClient()` — reads a number → `CLIENT_SEL`
+  - `api_ask_creds()` — gets pass from `$AMNEZIAWG_DIR/params` (WEB_PASS) or asks once
+  - `api_get/post/del()` — curl wrappers with `-u "$WEB_USER_CACHE:$WEB_PASS_CACHE" -k`
+- Menu items use number selection (no manual name typing):
+  `1) newClient` `2) listClients(printClients)` `3) revokeClient(printClients+selectClient)`
+  `4) showClientQR(printClients+selectClient, qrencode ANSIUTF8)` `5) changeIParams`
+  `6) manage_web_panel` `7) manage_build_agent(printClients+selectClient)` `8) change_web_password`
+  `9) change_web_port` `10) manage_certificate` `11) manage_restart` `12) manage_logs`
+  `13) manage_backup` `14) manage_uninstall` `0) Exit`
+- `source awg-manager.sh` does NOT launch menu (guard `BASH_SOURCE[0]==${0}` at end) —
+  only `bash awg-manager.sh` runs it. Lets you test functions individually.
+- `revokeClient`/`showClientQR`/`manage_build_agent` call `printClients`+`selectClient`
+  (pick by digit), never ask name manually.
+
 ## Verify
 
 1. `awg show awg0` → Jc/Jmin/Jmax/S1-S4/**H1-H4**/**I1** visible, peers, `latest handshake < 1m` after agent runs

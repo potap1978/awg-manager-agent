@@ -214,6 +214,55 @@ bash awg-manager.sh
 
 ---
 
+## 🖥 КОНСОЛЬНОЕ МЕНЮ (awg-manager.sh → manageMenu)
+
+После установки `bash /root/awg-manager.sh` открывает меню (14 пунктов).
+Все пункты РАБОТАЮТ (исправлены баги: `newClient: command not found`, неверный
+статус AWG, пустой список при удалении).
+
+### Статус AWG в меню
+Показывается через `ip -br link show awg0 | grep UP` (НЕ `systemctl is-active awg0` —
+awg0 это интерфейс, а не юнит; `awg-quick@awg0` — юнит). Если interface UP → "active".
+
+### Клиенты через веб-API (НЕ через awg0.conf grep)
+Клиенты управляются FastAPI. Меню дёргает API через curl (basic-auth):
+- `printClients()` — заполняет массив `CLIENT_NAMES` из `GET /api/status`,
+  выводит пронумерованный список `1) имя`, `2) имя`...
+- `selectClient()` — `read` номера → `CLIENT_SEL` = выбранное имя
+- `api_ask_creds()` — берёт пароль из `$AMNEZIAWG_DIR/params` (WEB_PASS) или
+  спрашивает один раз (сохраняет в `WEB_PASS_CACHE` на сессию меню)
+- `api_get/post/del()` — curl-обёртки с `-u "$WEB_USER_CACHE:$WEB_PASS_CACHE" -k`
+
+### Пункты меню (с выбором по номеру)
+```
+1) Add a new user        → newClient        (ввод имени)
+2) List all users        → listClients      (printClients: 1) .. N) )
+3) Revoke existing user   → revokeClient     (printClients + selectClient по номеру)
+4) Show client QR        → showClientQR     (printClients + selectClient, qrencode -t ANSIUTF8)
+5) Change I1-I5 params    → changeIParams    (показ I1-I5, sed в awg0.conf, awg-quick down;up)
+6) --- Web Panel ---      → manage_web_panel (status + restart)
+7) Build agent (.exe)     → manage_build_agent (printClients + selectClient по номеру)
+8) Change web password    → change_web_password (htpasswd + reload + params WEB_PASS)
+9) Change web port        → change_web_port
+10) Certificate           → manage_certificate (Let's Encrypt / self-signed)
+11) Restart services      → manage_restart (AWG/Panel/nginx/All)
+12) View logs             → manage_logs (panel/nginx)
+13) Backup / Restore      → manage_backup
+14) Uninstall             → manage_uninstall
+0) Exit
+```
+
+### КРИТИЧНО для меню
+- При `source awg-manager.sh` меню НЕ запускается (guard `BASH_SOURCE[0]==0` в конце).
+  Запуск только при `bash awg-manager.sh`. Это чтобы функции можно было тестировать отдельно.
+- НЕ дублируй python-парсер статуса в каждой функции — используй `printClients()`.
+- `revokeClient`/`showClientQR`/`manage_build_agent` НЕ спрашивают имя вручную —
+  вызывают `printClients` + `selectClient` (выбор цифрой).
+- Пароль панели: если `WEB_PASS` нет в params, `api_ask_creds` спросит ОДИН раз
+  за сессию меню (не при каждом пункте).
+
+---
+
 ## ⚠️ PITFALLS (не повторять)
 
 - НЕ менять ListenPort без спроса (пользователь чувствителен к смене портов).
